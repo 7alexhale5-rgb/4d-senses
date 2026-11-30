@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -34,6 +35,14 @@ from pathlib import Path
 OUTPUT_BASE = Path("/tmp/video-intelligence")
 GROQ_ENV = Path.home() / ".claude/secrets/groq.env"
 HUME_ENV = Path.home() / ".claude/secrets/hume.env"
+# Media is about 1 GB a video and is regenerable from the URL; the report, transcript, caption, frames and sheets
+# are kept. Deleted once report.md is written (11/30: /tmp/video-intelligence had reached 9.1 GB).
+MEDIA = ("video.mp4", "audio.wav", "audio_compressed.mp3")
+CHUNK_DIR = "audio_chunks"
+GROQ_LIMIT_MB = 24  # Groq Whisper refuses files over 25 MB
+CHUNK_SECONDS = 600  # 10 minutes of 64 kbps mono mp3 is under 5 MB
+# 480p is enough for frames, contact sheets and Gemini; full quality was 0.5 to 2 GB a video.
+DOWNLOAD_FORMAT = "bv*[height<=480]+ba/b[height<=480]/b"
 
 
 def load_env(env_file):
@@ -48,8 +57,55 @@ def load_env(env_file):
 
 
 def get_video_id(url):
-    """Generate a short ID from URL."""
+    """Generate a short ID from URL (the folder name before 11/30, still read for reuse)."""
     return hashlib.md5(url.encode()).hexdigest()[:12]
+
+
+def canonical_id(url):
+    """One id per video, whatever the link looks like (youtu.be, ?si=, ?is=, watch?v=): yt-dlp's extractor and id.
+
+    Falls back to the URL hash when yt-dlp cannot read it. 11/30: one 44-minute video sat in three folders."""
+    try:
+        r = subprocess.run(["yt-dlp", "--skip-download", "--no-warnings", "--print", "%(extractor_key)s-%(id)s", url],
+                           capture_output=True, text=True, timeout=60)
+        line = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else ""
+        if re.fullmatch(r"[\w.-]{3,100}", line):
+            return line.lower()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return get_video_id(url)
+
+
+def existing_report(url, video_id):
+    """report.md from an earlier run of the same video (new id, or the old URL-hash folder), else None."""
+    for d in (OUTPUT_BASE / video_id, OUTPUT_BASE / get_video_id(url)):
+        if (d / "report.md").is_file():
+            return d / "report.md"
+    return None
+
+
+def drop_media(output_dir):
+    """Delete the regenerable media once report.md exists. Returns bytes freed; does nothing without a report."""
+    if not (output_dir / "report.md").is_file():
+        return 0
+    freed = 0
+    for name in MEDIA:
+        f = output_dir / name
+        if f.is_file():
+            freed += f.stat().st_size
+            f.unlink()
+    chunks = output_dir / CHUNK_DIR
+    if chunks.is_dir():
+        for f in chunks.iterdir():
+            freed += f.stat().st_size
+            f.unlink()
+        chunks.rmdir()
+    return freed
+
+
+def _ffmpeg_timeout(seconds):
+    """A time limit that grows with the video: a 60 s cap killed every run over about 20 minutes."""
+    return max(120, int((seconds or 0) * 0.5) + 120)
 
 
 def download_video(url, output_dir):
@@ -62,11 +118,12 @@ def download_video(url, output_dir):
 
     cmd = [
         "yt-dlp",
+        "-f", DOWNLOAD_FORMAT,
         "-o", str(video_path),
         "--merge-output-format", "mp4",
         url
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
 
     if not video_path.exists():
         # yt-dlp sometimes adds format suffix
@@ -113,8 +170,84 @@ def get_metadata(video_path):
     return meta
 
 
-def transcribe(video_path, output_dir):
-    """Transcribe with Groq Whisper (fast + free)."""
+class TranscriptionError(Exception):
+    pass
+
+
+def groq_call(audio_path, api_key):
+    """One Groq Whisper request. Raises TranscriptionError when the answer has no text (11/30: a 60-minute file
+    over the size limit came back as an error, and the error was saved as an empty transcript)."""
+    result = subprocess.run([
+        "curl", "-s", "-X", "POST",
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        "-H", f"Authorization: Bearer {api_key}",
+        "-H", "Content-Type: multipart/form-data",
+        "-F", "model=whisper-large-v3",
+        "-F", f"file=@{audio_path}",
+        "-F", "response_format=verbose_json",
+        "-F", "timestamp_granularities[]=word",
+        "-F", "timestamp_granularities[]=segment",
+    ], capture_output=True, text=True, timeout=300)
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        raise TranscriptionError(f"Groq answered with no JSON (curl exit {result.returncode})")
+    if not isinstance(data, dict) or "error" in data or "text" not in data:
+        err = data.get("error") if isinstance(data, dict) else data
+        msg = err.get("message") if isinstance(err, dict) else err
+        raise TranscriptionError(f"Groq error: {str(msg)[:200]}")
+    return data
+
+
+def merge_chunks(parts):
+    """parts: [(offset seconds, Groq answer)] -> (text, segments, words) with times moved by each offset."""
+    texts, segments, words = [], [], []
+    for offset, data in parts:
+        texts.append(data.get("text", "").strip())
+        for seg in data.get("segments", []):
+            seg = dict(seg)
+            seg["start"] = seg.get("start", 0) + offset
+            seg["end"] = seg.get("end", 0) + offset
+            seg["id"] = len(segments)
+            segments.append(seg)
+        for w in data.get("words", []):
+            w = dict(w)
+            w["start"] = w.get("start", 0) + offset
+            w["end"] = w.get("end", 0) + offset
+            words.append(w)
+    return " ".join(t for t in texts if t), segments, words
+
+
+def _duration(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def _audio_parts(audio_path, output_dir, duration):
+    """[(offset, file)]: the file itself when it fits Groq's limit, else 10-minute mp3 pieces."""
+    if audio_path.stat().st_size / 1024 / 1024 <= GROQ_LIMIT_MB:
+        return [(0.0, audio_path)]
+    chunks = output_dir / CHUNK_DIR
+    chunks.mkdir(exist_ok=True)
+    print(f"      Audio over {GROQ_LIMIT_MB}MB: cutting into {CHUNK_SECONDS // 60}-minute pieces...")
+    subprocess.run([
+        "ffmpeg", "-y", "-loglevel", "error", "-i", str(audio_path), "-f", "segment",
+        "-segment_time", str(CHUNK_SECONDS), "-ac", "1", "-ar", "16000", "-codec:a", "libmp3lame", "-b:a", "64k",
+        str(chunks / "part_%03d.mp3"),
+    ], capture_output=True, timeout=_ffmpeg_timeout(duration))
+    parts, offset = [], 0.0
+    for f in sorted(chunks.glob("part_*.mp3")):
+        parts.append((offset, f))
+        offset += _duration(f)
+    return parts
+
+
+def transcribe(video_path, output_dir, duration=None):
+    """Transcribe with Groq Whisper (fast + free); long audio in pieces; a failure is said, never saved blank."""
     print("[3/6] HEARING (Groq Whisper transcription)...")
     # Try loading from env file first, then fall back to env vars
     load_env(GROQ_ENV)
@@ -131,42 +264,18 @@ def transcribe(video_path, output_dir):
             "ffmpeg", "-y", "-i", str(video_path),
             "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
             str(audio_path)
-        ], capture_output=True, timeout=60)
+        ], capture_output=True, timeout=_ffmpeg_timeout(duration))
 
-    # Check file size — Groq limit is 25MB
-    audio_size = audio_path.stat().st_size / 1024 / 1024
-    if audio_size > 25:
-        print(f"      Audio too large ({audio_size:.1f}MB). Compressing...")
-        compressed = output_dir / "audio_compressed.mp3"
-        subprocess.run([
-            "ffmpeg", "-y", "-i", str(audio_path),
-            "-codec:a", "libmp3lame", "-b:a", "64k",
-            str(compressed)
-        ], capture_output=True, timeout=60)
-        audio_path = compressed
-
-    # Call Groq API via curl (reliable multipart handling)
     try:
-        result = subprocess.run([
-            "curl", "-s", "-X", "POST",
-            "https://api.groq.com/openai/v1/audio/transcriptions",
-            "-H", f"Authorization: Bearer {api_key}",
-            "-H", "Content-Type: multipart/form-data",
-            "-F", "model=whisper-large-v3",
-            "-F", f"file=@{audio_path};type=audio/wav",
-            "-F", "response_format=verbose_json",
-            "-F", "timestamp_granularities[]=word",
-            "-F", "timestamp_granularities[]=segment",
-        ], capture_output=True, text=True, timeout=120)
-        data = json.loads(result.stdout)
-    except Exception as e:
-        print(f"      Groq error: {e}. Falling back to CLI.")
-        return transcribe_cli(video_path, output_dir)
+        parts = [(offset, groq_call(f, api_key)) for offset, f in _audio_parts(audio_path, output_dir, duration)]
+        if not parts:
+            raise TranscriptionError("no audio to send")
+    except (TranscriptionError, OSError, subprocess.SubprocessError) as e:
+        return _transcription_failed(output_dir, str(e))
 
-    # Save outputs
-    transcript_text = data.get("text", "")
-    segments = data.get("segments", [])
-    words = data.get("words", [])
+    transcript_text, segments, words = merge_chunks(parts)
+    if not transcript_text.strip() and (duration or 0) > 60:
+        return _transcription_failed(output_dir, f"empty transcript for {duration / 60:.0f} minutes of audio")
 
     (output_dir / "transcript.txt").write_text(transcript_text)
     (output_dir / "transcript.json").write_text(json.dumps(segments, indent=2))
@@ -177,8 +286,15 @@ def transcribe(video_path, output_dir):
         print(f"      {len(words)} word timestamps saved")
 
     word_count = len(transcript_text.split())
-    print(f"      {word_count} words | {len(segments)} segments | {len(words)} word timestamps")
+    print(f"      {word_count} words | {len(segments)} segments | {len(words)} word timestamps | {len(parts)} piece(s)")
     return {"text": transcript_text, "segments": segments, "words": words}
+
+
+def _transcription_failed(output_dir, why):
+    print(f"      TRANSCRIPTION FAILED: {why}")
+    text = f"[transcription failed: {why}]"
+    (output_dir / "transcript.txt").write_text(text)
+    return {"text": text, "segments": [], "failed": True}
 
 
 def transcribe_cli(video_path, output_dir):
@@ -189,7 +305,7 @@ def transcribe_cli(video_path, output_dir):
             "ffmpeg", "-y", "-i", str(video_path),
             "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
             str(audio_path)
-        ], capture_output=True, timeout=60)
+        ], capture_output=True, timeout=1800)
 
     # Try groq-transcribe script directly
     groq_script = Path.home() / ".claude/skills/_youtube-execution/groq_transcribe.py"
@@ -219,7 +335,7 @@ def diarize(video_path, output_dir):
                     "ffmpeg", "-y", "-i", str(video_path),
                     "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
                     str(audio_path)
-                ], capture_output=True, timeout=60)
+                ], capture_output=True, timeout=1800)
 
             result = subprocess.run(
                 ["python3", str(diarize_script), str(audio_path)],
@@ -251,27 +367,35 @@ def extract_frames(video_path, output_dir, num_frames=10, duration=None):
     else:
         interval = 3  # fallback: every 3 seconds
 
-    subprocess.run([
-        "ffmpeg", "-y", "-i", str(video_path),
-        "-vf", f"fps=1/{interval:.1f}",
-        "-q:v", "2",
-        "-frames:v", str(num_frames),
-        str(frames_dir / "frame_%03d.jpg")
-    ], capture_output=True, timeout=60)
+    # One seek per frame: a filter over the whole file hit the 60 s cap on long videos and stopped the run.
+    for i in range(num_frames):
+        t = i * interval + interval / 2
+        if duration and t >= duration:
+            break
+        try:
+            subprocess.run([
+                "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t:.1f}", "-i", str(video_path),
+                "-frames:v", "1", "-q:v", "2", str(frames_dir / f"frame_{i + 1:03d}.jpg")
+            ], capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            print(f"      frame {i + 1} timed out; skipped")
 
     frames = sorted(frames_dir.glob("frame_*.jpg"))
     print(f"      Extracted {len(frames)} frames")
     return frames
 
 
-def contact_sheets(video_path, output_dir, fps=2, per_sheet=30):
+def contact_sheets(video_path, output_dir, fps=2, per_sheet=30, duration=None):
     """Tile every frame at `fps` into contact sheets (Alex's 2 frames/second rule)."""
     sheets_dir = output_dir / "sheets"
     sheets_dir.mkdir(exist_ok=True)
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video_path),
            "-vf", f"fps={fps},scale=320:-1,tile=6x{per_sheet // 6}",
            str(sheets_dir / "sheet_%02d.jpg")]
-    subprocess.run(cmd, capture_output=True, timeout=300)
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=_ffmpeg_timeout(duration) + 300)
+    except subprocess.TimeoutExpired:
+        print("      contact sheets timed out; keeping the sheets made so far")
     sheets = sorted(sheets_dir.glob("sheet_*.jpg"))
     print(f"      {len(sheets)} contact sheet(s) at {fps} fps, {per_sheet} frames each")
     return sheets
@@ -453,7 +577,11 @@ def main():
     args = parser.parse_args()
 
     # Setup
-    video_id = get_video_id(args.url)
+    video_id = canonical_id(args.url)
+    done = existing_report(args.url, video_id)
+    if done:
+        print(f"Already processed: {done}")
+        return
     output_dir = OUTPUT_BASE / video_id
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -483,7 +611,7 @@ def main():
     gemini_perception = gemini_native_perception(video_path, output_dir)
 
     # Tier 2: Manual pipeline (always runs for transcript/frames — needed for downstream tools)
-    transcript = transcribe(video_path, output_dir)
+    transcript = transcribe(video_path, output_dir, duration=meta.get("duration"))
 
     diarization = None
     if config["diarize"] and not args.no_diarize:
@@ -493,7 +621,7 @@ def main():
                            num_frames=config["frames"],
                            duration=meta.get("duration"))
 
-    sheets = contact_sheets(video_path, output_dir)
+    sheets = contact_sheets(video_path, output_dir, duration=meta.get("duration"))
     caption = fetch_caption(args.url, output_dir)
 
     faces = []
@@ -503,6 +631,9 @@ def main():
     report_path = generate_report(args.url, meta, transcript, diarization, frames, faces, output_dir,
                                   gemini_perception=gemini_perception, sheets=sheets, caption=caption)
 
+    freed = drop_media(output_dir)
+    if freed:
+        print(f"  Media deleted after the report: {freed / 1024 / 1024:.0f}MB freed")
     elapsed = time.time() - start
     print(f"\n{'='*60}")
     print(f"  COMPLETE in {elapsed:.1f}s")
